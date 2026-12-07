@@ -1,6 +1,8 @@
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 
+import { consumeRuntimeLastError } from '@/lib/port';
+
 /**
  * MCP transport over a `chrome.runtime.Port`.
  *
@@ -61,6 +63,10 @@ export class ChromePortTransport implements Transport {
   };
 
   private handleDisconnect = (): void => {
+    // The host closed the session, or Chrome tore the port down. Either way the
+    // slot has to be read: an event that leaves `lastError` unread is reported
+    // as an unchecked error, and a normal session end is not an error.
+    consumeRuntimeLastError();
     if (this.closed) return;
     this.closed = true;
     this.onclose?.();

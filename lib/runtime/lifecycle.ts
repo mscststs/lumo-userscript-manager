@@ -2,11 +2,18 @@
  * Document lifecycle for the runtime components.
  *
  * A document that goes into the back/forward cache is *frozen*, not destroyed:
- * it keeps its JS realm, its `MessageChannel` ports and its `chrome.runtime`
- * port, and no content script or user script is executed again when it is
- * restored. That makes `pagehide` a reversible signal, which is why every
- * runtime component needs the same three-phase model instead of treating
- * `pagehide` as "the document is gone":
+ * it keeps its JS realm and its `MessageChannel` ports, and no content script or
+ * user script is executed again when it is restored. That makes `pagehide` a
+ * reversible signal, which is why every runtime component needs the same
+ * three-phase model instead of treating `pagehide` as "the document is gone".
+ *
+ * The one resource the browser does reclaim is the `chrome.runtime.Port`: Chrome
+ * disconnects the page's extension ports at the freeze point and explains why
+ * through `chrome.runtime.lastError` ("The page keeping the extension port is
+ * moved into back/forward cache...", see `lib/port.ts`). A frozen document can
+ * therefore lose its event channel without any code of ours running — restoring
+ * has to reconnect rather than ping — while suspend itself must still stay
+ * harmless, because the browser may freeze and then evict without a restore.
  *
  * ```
  *             pagehide(persisted=true)

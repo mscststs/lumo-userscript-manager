@@ -5,6 +5,7 @@ import {
   type OffscreenRequestMessage,
   type OffscreenXhrEvent,
 } from '@/lib/offscreen/protocol';
+import { consumeRuntimeLastError } from '@/lib/port';
 
 /**
  * Service-worker side of the offscreen bridge.
@@ -91,8 +92,19 @@ function connect(): Promise<chrome.runtime.Port> {
     const port = chrome.runtime.connect({ name: OFFSCREEN_PORT });
     port.onMessage.addListener((message: OffscreenReplyMessage) => handleMessage(message));
     port.onDisconnect.addListener(() => {
+      // Chrome reports why the offscreen document went away through
+      // `lastError` (it is torn down with the worker, or when the extension
+      // reloads). Read it before failing the in-flight calls so the teardown is
+      // not also logged as an unchecked error.
+      const reason = consumeRuntimeLastError();
       portPromise = null;
-      rejectAll(new Error('The offscreen document disconnected.'));
+      rejectAll(
+        new Error(
+          reason
+            ? `The offscreen document disconnected: ${reason}`
+            : 'The offscreen document disconnected.',
+        ),
+      );
     });
     return port;
   })().catch((error) => {

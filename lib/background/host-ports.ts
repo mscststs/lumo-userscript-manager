@@ -1,3 +1,5 @@
+import { consumeRuntimeLastError } from '@/lib/port';
+
 export interface HostPortRecord {
   port: chrome.runtime.Port;
   tabId: number;
@@ -49,6 +51,12 @@ export function registerHostPort(
   };
   ports.set(key(record.tabId, record.frameId), record);
   port.onDisconnect.addListener(() => {
+    // The reason is expected noise: Chrome closes the port when the page enters
+    // the back/forward cache and says so through `lastError`, and it logs every
+    // event that leaves the slot unread. Reading it is all this handler needs to
+    // do with it — the frame's port is rebuilt by `host:ready` after the
+    // document restores and the bridge reconnects.
+    consumeRuntimeLastError();
     const current = ports.get(key(record.tabId, record.frameId));
     if (current?.port !== port) return;
     ports.delete(key(record.tabId, record.frameId));

@@ -12,6 +12,7 @@ import {
   type HostResponse,
 } from '../protocol';
 import { observePageLifecycle } from '../lifecycle';
+import { consumeRuntimeLastError } from '@/lib/port';
 
 const MAX_CLIENTS = 8;
 const BACKGROUND_PORT_NAME = 'lumo:bridge';
@@ -58,6 +59,8 @@ export function startContentBridge(): void {
   let bgPort: chrome.runtime.Port | null = null;
   let bgConnecting = false;
   let bgEverConnected = false;
+  /** The document was frozen by the back/forward cache (`pagehide`). */
+  let suspended = false;
   let retryDelay = RETRY_MIN_MS;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
@@ -127,7 +130,24 @@ export function startContentBridge(): void {
       retryDelay = RETRY_MIN_MS;
       port.onMessage.addListener(handleBackgroundMessage);
       port.onDisconnect.addListener(() => {
+        // Chrome closes a page's extension ports when the document enters the
+        // back/forward cache and reports that through `lastError`; the worker
+        // being evicted reports nothing at all. Read the slot in both cases so
+        // an expected teardown is not logged as an unchecked error.
+        consumeRuntimeLastError();
+        // A successor port may already have replaced this one when a reconnect
+        // raced the browser's own teardown. Its disconnect says nothing about
+        // the channel we are holding now.
+        if (bgPort !== port) return;
         bgPort = null;
+        if (disposed) return;
+        if (suspended) {
+          // The document is frozen: a retry timer would not fire until the
+          // restore, and the restore reconnects on its own. A document that is
+          // frozen and never restored is destroyed, so it never needs this
+          // channel again either.
+          return;
+        }
         // The worker was evicted or the extension reloaded. The RPC channel
         // (sendMessage) still works, so only the event channel needs recovery.
         scheduleReconnect();
@@ -151,7 +171,7 @@ export function startContentBridge(): void {
     return new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage({ type, payload }, (response: HostResponse | undefined) => {
-          const lastError = chrome.runtime.lastError?.message;
+          const lastError = consumeRuntimeLastError();
           if (lastError) {
             resolve({ ok: false, error: lastError, code: 'BACKGROUND_UNAVAILABLE' });
             return;
@@ -292,22 +312,24 @@ export function startContentBridge(): void {
   /**
    * Back/forward cache restore.
    *
-   * Nothing is injected into a restored document, so the only way the bridge
-   * can be whole again is by never having been torn down. Restoring therefore
-   * repairs at most the event channel, and only when there is something to
-   * repair:
+   * Nothing is injected into a restored document, so the bridge survives the
+   * round trip by never having been torn down. Restoring therefore repairs at
+   * most the event channel, and only when there is something to repair:
    *
    *  - a document without a single engine handshake stays lazy; a back/forward
    *    trip must not wake the service worker;
-   *  - a live port is pinged instead of replaced, because reconnecting would
-   *    drop the worker-side registrations, broadcast `menus-changed` and make
-   *    every menu row blink for no reason;
-   *  - a dead port (worker recycled) is replaced immediately instead of waiting
-   *    for the retry backoff, and the existing `notifyResume()` replay tells
-   *    every engine to re-register its menus.
+   *  - Chrome disconnects the page's extension ports at the freeze point, so the
+   *    usual case is a dead port; it is replaced immediately instead of waiting
+   *    for the retry backoff, and the reconnect sends `host:ready` (rebuilding
+   *    the worker-side record) plus `notifyResume()` (telling every engine to
+   *    replay its transient registrations);
+   *  - a port that survived the freeze (browsers that do not tear ports down) is
+   *    pinged instead of replaced, because reconnecting would drop the
+   *    worker-side registrations for no reason.
    */
   const resumeBackgroundChannel = () => {
     if (disposed) return;
+    suspended = false;
     // The extension was reloaded while the page sat in the cache: the runtime
     // id is gone and no reconnection can ever succeed.
     if (!chrome.runtime?.id) {
@@ -335,11 +357,15 @@ export function startContentBridge(): void {
 
   window.addEventListener('message', handleHello);
 
-  // `pagehide` is not a terminal signal: a document that enters the
-  // back/forward cache keeps its realm and its ports, and nothing is injected
-  // into it again on restore. The bridge therefore suspends by doing nothing and
-  // only tears down when the document really goes away.
+  // `pagehide` is not a terminal signal: a frozen document keeps its realm and
+  // its engine channels, and nothing is injected into it again on restore. Only
+  // the extension port is torn down by the browser itself, which is why suspend
+  // records the freeze instead of acting on it: the disconnect handler must not
+  // start a retry loop that could only run after the restore.
   unbindLifecycle = observePageLifecycle({
+    onSuspend: () => {
+      suspended = true;
+    },
     onResume: resumeBackgroundChannel,
     onTerminate: cleanup,
   });

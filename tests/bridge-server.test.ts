@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { BRIDGE_HELLO, BRIDGE_READY } from '@/lib/runtime/protocol';
+import { BRIDGE_HELLO, BRIDGE_READY, BRIDGE_RESUME } from '@/lib/runtime/protocol';
 import { startContentBridge } from '@/lib/runtime/transport/bridge-server';
+
+/**
+ * The reason Chrome reports on `port.onDisconnect` when a page enters the
+ * back/forward cache. It is the first thing to read in the handler: Chrome logs
+ * any event that ends with the slot still filled as an unchecked error.
+ */
+const BFCACHE_CLOSE_MESSAGE =
+  'The page keeping the extension port is moved into back/forward cache, so the message channel is closed.';
 
 interface FakePort {
   closed: boolean;
@@ -62,8 +70,10 @@ interface FakeRuntimePort {
   onDisconnect: { addListener: (listener: () => void) => void };
   postMessage(message: unknown): void;
   disconnect(): void;
-  /** Simulate the service worker being recycled underneath a frozen page. */
-  kill(): void;
+  /** Dispatch the disconnect listeners, with Chrome's `lastError` slot set. */
+  emitDisconnect(reason?: string): void;
+  /** Simulate the browser tearing the port down (bfcache freeze, worker exit). */
+  kill(reason?: string): void;
 }
 
 function createRuntimePort(): FakeRuntimePort {
@@ -86,11 +96,40 @@ function createRuntimePort(): FakeRuntimePort {
     disconnect() {
       this.disconnected = true;
     },
-    kill() {
+    emitDisconnect(reason?: string) {
+      dispatchEventWithLastError(reason, () => {
+        for (const listener of [...disconnectListeners]) listener();
+      });
+    },
+    kill(reason?: string) {
       this.dead = true;
-      for (const listener of disconnectListeners) listener();
+      this.emitDisconnect(reason);
     },
   };
+}
+
+/** Chrome's per-event `lastError` slot, faked so tests can prove it is read. */
+let lastError: { message: string } | undefined;
+let lastErrorReads = 0;
+let uncheckedLastErrors: string[] = [];
+
+/**
+ * Dispatch an event that ends with `chrome.runtime.lastError` filled in.
+ *
+ * Chrome reports every event that finishes without reading the slot as an
+ * `Unchecked runtime.lastError`; the fake records those, so a handler that
+ * forgets to consume it fails here instead of in a user's error list.
+ */
+function dispatchEventWithLastError(message: string | undefined, run: () => void): void {
+  lastError = message ? { message } : undefined;
+  try {
+    run();
+  } finally {
+    if (lastError) {
+      uncheckedLastErrors.push(lastError.message);
+      lastError = undefined;
+    }
+  }
 }
 
 let fakeWindow: FakeWindow;
@@ -103,6 +142,9 @@ beforeEach(() => {
   runtimePorts = [];
   connectCalls = 0;
   sentMessages = [];
+  lastError = undefined;
+  lastErrorReads = 0;
+  uncheckedLastErrors = [];
   (globalThis as Record<string, unknown>).window = fakeWindow;
   (globalThis as Record<string, unknown>).location = { href: 'https://example.test/page' };
   (globalThis as Record<string, unknown>).chrome = {
@@ -118,7 +160,13 @@ beforeEach(() => {
         sentMessages.push(message);
         callback?.({ ok: true, result: undefined });
       },
-      lastError: undefined,
+      // Reading the slot clears it, exactly like the real API.
+      get lastError() {
+        lastErrorReads += 1;
+        const current = lastError;
+        lastError = undefined;
+        return current;
+      },
     },
   };
 });
@@ -166,7 +214,7 @@ describe('startContentBridge', () => {
     expect(() => fakeWindow.dispatch('pagehide', { persisted: false })).not.toThrow();
   });
 
-  it('keeps every channel alive across a back/forward cache round trip', async () => {
+  it('pings the event channel when a round trip leaves it alive', async () => {
     startContentBridge();
 
     const port = handshake();
@@ -182,8 +230,8 @@ describe('startContentBridge', () => {
     fakeWindow.dispatch('pageshow', { persisted: true });
     expect(port.closed).toBe(false);
     expect(backgroundPort.disconnected).toBe(false);
-    // A healthy port is not replaced: reconnecting would drop the worker-side
-    // registrations and make every menu row blink.
+    // A port that survived the freeze is not replaced: reconnecting would drop
+    // the worker-side registrations and make every menu row blink.
     expect(connectCalls).toBe(1);
     expect(backgroundPort.posted).toContainEqual({ type: 'host:ping' });
 
@@ -195,6 +243,59 @@ describe('startContentBridge', () => {
     expect(sentMessages).toContainEqual(
       expect.objectContaining({ type: 'host:gm', payload: expect.anything() }),
     );
+  });
+
+  it('reconnects the event channel Chrome closed when the page entered the cache', () => {
+    startContentBridge();
+
+    const port = handshake();
+    expect(connectCalls).toBe(1);
+    const backgroundPort = runtimePorts[0]!;
+
+    // Chrome freezes the document first (`pagehide`), then closes the page's
+    // extension port and reports the reason through `lastError`.
+    fakeWindow.dispatch('pagehide', { persisted: true });
+    const readsBefore = lastErrorReads;
+    backgroundPort.kill(BFCACHE_CLOSE_MESSAGE);
+
+    // The reason is consumed, not left for Chrome to report as unchecked.
+    expect(lastErrorReads).toBeGreaterThan(readsBefore);
+    expect(uncheckedLastErrors).toEqual([]);
+    // A frozen document must not start a retry loop for a channel it cannot use:
+    // the timer would only fire after the restore, which reconnects anyway.
+    expect(connectCalls).toBe(1);
+
+    fakeWindow.dispatch('pageshow', { persisted: true });
+    expect(connectCalls).toBe(2);
+    // The new port rebuilds the worker-side record, which is what the engine's
+    // menu replay is addressed to.
+    expect(runtimePorts[1]!.posted).toContainEqual(
+      expect.objectContaining({ type: 'host:ready' }),
+    );
+    expect(port.posted).toContainEqual({ __lumo: BRIDGE_RESUME });
+    expect(port.closed).toBe(false);
+  });
+
+  it('ignores the disconnect of a port that a reconnect already replaced', () => {
+    startContentBridge();
+
+    handshake();
+    const stale = runtimePorts[0]!;
+
+    // The browser killed the port, but its `onDisconnect` has not been
+    // dispatched yet when the restore reconnects.
+    stale.dead = true;
+    fakeWindow.dispatch('pageshow', { persisted: true });
+    expect(connectCalls).toBe(2);
+    const fresh = runtimePorts[1]!;
+
+    // The late event must not clear the channel that is in use now.
+    stale.emitDisconnect(BFCACHE_CLOSE_MESSAGE);
+    expect(uncheckedLastErrors).toEqual([]);
+
+    fakeWindow.dispatch('pageshow', { persisted: true });
+    expect(connectCalls).toBe(2);
+    expect(fresh.posted).toContainEqual({ type: 'host:ping' });
   });
 
   it('reconnects immediately on restore when the worker was recycled', () => {

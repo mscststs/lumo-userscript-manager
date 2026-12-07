@@ -5,6 +5,7 @@ import {
   sameOriginTarget,
   type SiteStateMessage,
 } from './protocol';
+import { consumeRuntimeLastError } from '@/lib/port';
 
 const UI_SETTINGS_KEY = 'uiSettings';
 
@@ -43,9 +44,9 @@ function readOptIn(): Promise<boolean> {
   return new Promise((resolve) => {
     try {
       chrome.storage.local.get(UI_SETTINGS_KEY, (items) => {
-        // Reading the error clears Chrome's "unchecked runtime.lastError"
-        // warning; a failure means "off", never "on".
-        void chrome.runtime.lastError;
+        // A failure means "off", never "on"; reading the slot also keeps Chrome
+        // from reporting the expected failure as an unchecked error.
+        consumeRuntimeLastError();
         const settings = items?.[UI_SETTINGS_KEY] as { siteIntegration?: unknown } | undefined;
         resolve(settings?.siteIntegration === true);
       });

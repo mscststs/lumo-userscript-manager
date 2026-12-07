@@ -27,7 +27,7 @@ Service Worker（唯一数据/权限中心）
 
 ### 1.1 文档生命周期
 
-`pagehide` 不是终态信号。进入 back/forward cache 的文档被**冻结**而非销毁：JS 域、`MessageChannel` 端口与 `chrome.runtime` 端口都保留，而且恢复时**不会重新注入**任何 content script / userScript。因此三个运行时组件（bridge、BridgeClient、engine）统一使用 `lib/runtime/lifecycle.ts` 的三态模型：
+`pagehide` 不是终态信号。进入 back/forward cache 的文档被**冻结**而非销毁：JS 域与 `MessageChannel` 端口保留，恢复时**不会重新注入**任何 content script / userScript。例外是 `chrome.runtime.Port`：Chrome 在冻结点会**主动断开**页面持有的扩展端口，并通过 `port.onDisconnect` 的 `chrome.runtime.lastError` 说明原因（"The page keeping the extension port is moved into back/forward cache, so the message channel is closed."）。因此冻结会把事件通道变成死通道，恢复必须**重建**而不是探活。所以三个运行时组件（bridge、BridgeClient、engine）统一使用 `lib/runtime/lifecycle.ts` 的三态模型：
 
 ```
             pagehide(persisted=true)
@@ -44,13 +44,15 @@ Service Worker（唯一数据/权限中心）
 2. **terminate 最多一次且不可逆。** `persisted` 缺失（无 bfcache 环境）按真正卸载处理，与旧行为一致。
 3. **resume 只由 `pageshow(persisted=true)` 驱动。** 新文档的首次 `pageshow` 是 `persisted=false`，必须忽略，否则注册会被重放两次。
 4. **恢复只能靠幂等重放，不能靠重新注入。** 页面被从 bfcache 驱逐或关闭标签页时不会再派发事件，清理依赖浏览器与端口 `onDisconnect`。
+5. **每个 `onDisconnect` 必须消费 `chrome.runtime.lastError`。** 浏览器按事件维护该槽位，事件结束时仍未读取就会被上报为 `Unchecked runtime.lastError`；bfcache 断连正是最常见的触发场景。统一入口是 `lib/port.ts` 的 `consumeRuntimeLastError()`。
 
 恢复路径（两条路径最终都汇聚到 `BridgeClient.onResume`，engine 只实现一个重放动作）：
 
 | 场景 | 恢复动作 |
 | --- | --- |
-| bfcache 往返，端口健康 | 无动作（零抖动，不产生多余 RPC） |
-| bfcache 往返，worker 曾被回收 | bridge `host:ping` 探活 → 立即重连 → `BRIDGE_RESUME` → 重放 |
+| bfcache 往返，端口被浏览器断开（Chrome） | 冻结期间不排重连 → `pageshow` 立即重连 → `host:ready` 重建 worker 侧记录 → `BRIDGE_RESUME` → 重放 |
+| bfcache 往返，端口存活（其他内核） | `host:ping` 探活；失败则重连 |
+| 冻结期间 worker 被回收 | 断开时按退避重连（冻结中不会触发定时器）→ `BRIDGE_RESUME` → 重放 |
 | bfcache 往返，引擎通道丢失 | BridgeClient 重建握手 → `onResume` → 重放 |
 | 从未建立过通道的文档 | 保持惰性，不唤醒 worker |
 | 冻结期间扩展被重载 | bridge 进入终态，引擎按 `BACKGROUND_UNAVAILABLE` 处理 |
